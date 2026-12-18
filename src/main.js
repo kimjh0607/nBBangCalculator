@@ -1,5 +1,5 @@
 import './style.css';
-import { calculateSettlement, formatAmount, formatResultText } from './calculator.js';
+import { calculateSettlement, formatAmount, formatResultText, getRoundTotal } from './calculator.js';
 // html2canvas loaded via CDN (index.html)
 
 // ============================================
@@ -9,6 +9,7 @@ let state = {
   meetingName: '',
   meetingDate: new Date().toISOString().split('T')[0],
   payerBankInfos: {},  // { participantId: '계좌문자열' }
+  remainderBearerId: null, // 1/N 끝전(나머지)을 낼 사람. null = 각 차수 결제자
   participants: [],
   rounds: [],
   result: null,
@@ -52,6 +53,7 @@ function resetState() {
     meetingName: '',
     meetingDate: new Date().toISOString().split('T')[0],
     payerBankInfos: {},
+    remainderBearerId: null,
     participants: [],
     rounds: [],
     result: null,
@@ -111,6 +113,7 @@ function removeParticipant(id) {
     r.noFoodIds = (r.noFoodIds || []).filter(pid => pid !== id);
     if (r.payerId === id) r.payerId = null;
   });
+  if (state.remainderBearerId === id) state.remainderBearerId = null;
   state.result = null;
   saveState();
   render();
@@ -243,11 +246,12 @@ function updateRound(roundId, field, value) {
       // 토글 ON 시 총액을 음식값으로 이동
       round.foodAmount = round.totalAmount;
       round.totalAmount = 0;
-    } else if (!value && round.foodAmount > 0) {
-      // 토글 OFF 시 음식+술 합산
-      round.totalAmount = round.foodAmount + round.drinkAmount;
+    } else if (!value && (round.foodAmount || round.drinkAmount || round.beverageAmount)) {
+      // 토글 OFF 시 음식+술+음료 합산 (음료값이 빠지지 않도록)
+      round.totalAmount = (round.foodAmount || 0) + (round.drinkAmount || 0) + (round.beverageAmount || 0);
       round.foodAmount = 0;
       round.drinkAmount = 0;
+      round.beverageAmount = 0;
     }
   } else if (field === 'name') {
     round[field] = value;
@@ -282,9 +286,20 @@ function doCalculate() {
     showToast('차수를 추가해주세요', 'info');
     return;
   }
-  state.result = calculateSettlement(state.participants, state.rounds);
+  const participantIds = new Set(state.participants.map(p => p.id));
+  const noPayerRound = state.rounds.find(r => getRoundTotal(r) !== 0 && !participantIds.has(r.payerId));
+  if (noPayerRound) {
+    showToast(`${noPayerRound.name}의 결제자를 선택해주세요`, 'info');
+    return;
+  }
+  state.result = calculateSettlement(state.participants, state.rounds, {
+    remainderBearerId: state.remainderBearerId,
+  });
   saveState();
   render();
+  if (state.result.warnings && state.result.warnings.length > 0) {
+    showToast(state.result.warnings[0], 'info');
+  }
 
   setTimeout(() => {
     const resultEl = document.getElementById('result-section');
@@ -622,9 +637,11 @@ function renderRoundCard(round, idx) {
   }).join('');
 
   // 결제자 옵션
-  const payerOptions = state.participants.map(p =>
-    `<option value="${p.id}" ${round.payerId === p.id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`
-  ).join('');
+  const payerChosen = state.participants.some(p => p.id === round.payerId);
+  const payerOptions = (payerChosen ? '' : '<option value="" selected disabled>결제자 선택</option>') +
+    state.participants.map(p =>
+      `<option value="${p.id}" ${round.payerId === p.id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`
+    ).join('');
 
   const amountInput = round.splitDrink
     ? `
@@ -799,8 +816,20 @@ function renderReceiptSummary() {
 
 function renderCalculateButton() {
   const canCalculate = state.participants.length > 0 && state.rounds.length > 0;
+  const bearerOptions = `<option value="" ${!state.remainderBearerId ? 'selected' : ''}>각 차수 결제자</option>` +
+    state.participants.map(p =>
+      `<option value="${p.id}" ${state.remainderBearerId === p.id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`
+    ).join('');
+  const bearerField = state.participants.length > 0 ? `
+      <div class="mb-2">
+        <div class="round-card__field-label">🪙 끝전 부담자</div>
+        <p class="text-muted text-sm" style="margin-bottom:var(--space-2)">1/N로 딱 나누어떨어지지 않는 몇 원은 이 사람이 내요 (그 차수에 없으면 결제자)</p>
+        <select data-action="update-remainder-bearer">${bearerOptions}</select>
+      </div>
+  ` : '';
   return `
     <section class="section section--cta" style="animation-delay: 0.2s">
+      ${bearerField}
       <button class="btn btn--primary btn--lg btn--full" id="calculate-btn"
               ${!canCalculate ? 'disabled style="opacity:0.5;cursor:not-allowed"' : ''}>
         <i data-lucide="calculator"></i>
@@ -842,6 +871,14 @@ function renderResult() {
     tableHtml += '</tr>';
   });
   tableHtml += '</tbody></table>';
+
+  // 끝전 안내
+  const remainders = state.result.remainders || [];
+  const nameOf = id => (state.participants.find(p => p.id === id) || {}).name || '';
+  const remainderHtml = remainders.length > 0
+    ? `<p class="text-muted text-sm mt-2">🪙 끝전: ${remainders.map(r =>
+        `${escapeHtml(r.roundName)} ${formatAmount(r.amount)} → ${escapeHtml(nameOf(r.toId))}`).join(' · ')}</p>`
+    : '';
 
   // 송금 내역
   const { transfers } = state.result;
@@ -888,6 +925,7 @@ function renderResult() {
       <div class="result-table-wrap">
         ${tableHtml}
       </div>
+      ${remainderHtml}
 
       <div class="section__title mt-4">
         <i data-lucide="send"></i>
@@ -1035,6 +1073,12 @@ function handleDelegatedChange(e) {
   const action = target.dataset.action;
 
   switch (action) {
+    case 'update-remainder-bearer':
+      state.remainderBearerId = target.value || null;
+      state.result = null;
+      saveState();
+      render();
+      break;
     case 'toggle-split-drink':
       updateRound(parseInt(target.dataset.round), 'splitDrink', target.checked);
       break;
