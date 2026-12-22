@@ -4,13 +4,27 @@
  */
 
 /**
- * 차수별 정산 계산
+ * 차수별 정산 계산 (1원 단위, 정수 연산)
+ *
+ * 원칙
+ *  - 모든 금액은 정수(원)로만 계산한다. 소수점·반올림이 없으므로
+ *    "각자 몫의 합 = 차수 총액", "송금 합계 = 받을 돈 합계"가 항상 1원까지 맞는다.
+ *  - 1/N로 나누어떨어지지 않는 끝전(나머지)은 끝전 부담자 한 명이 낸다.
+ *    끝전 부담자: options.remainderBearerId → 그 차수 결제자 → 그 차수 첫 참여자 순으로,
+ *    그 차수에 참석한 사람 중에서 정한다.
+ *  - 결제자는 그 차수에 참석하지 않았어도 결제한 금액 전부를 돌려받는다.
+ *
  * @param {Array} participants - [{id, name}]
- * @param {Array} rounds - [{id, name, totalAmount, foodAmount, drinkAmount, splitDrink, payerId, participantIds, drinkerIds}]
- * @returns {Object} { matrix, totals, notes, transfers }
+ * @param {Array} rounds - [{id, name, totalAmount, foodAmount, drinkAmount, beverageAmount, splitDrink,
+ *                           payerId, participantIds, drinkerIds, beveragerIds, noFoodIds}]
+ * @param {Object} [options] - { remainderBearerId }
+ * @returns {Object} { matrix, totals, notes, transfers, remainders, warnings, balances }
  */
-export function calculateSettlement(participants, rounds) {
-    // 참여자별 잔액 (양수 = 받을 돈, 음수 = 보낼 돈)
+export function calculateSettlement(participants, rounds, options = {}) {
+    const { remainderBearerId = null } = options;
+    const participantIdSet = new Set(participants.map(p => p.id));
+
+    // 참여자별 잔액 (양수 = 받을 돈, 음수 = 보낼 돈) — 정수
     const balances = {};
     participants.forEach(p => { balances[p.id] = 0; });
 
@@ -21,91 +35,102 @@ export function calculateSettlement(participants, rounds) {
         rounds.forEach(r => { matrix[p.id][r.id] = null; }); // null = 미참여
     });
 
-    // 비고 정보
     const notes = {};
     participants.forEach(p => { notes[p.id] = []; });
 
+    const remainders = []; // [{roundId, roundName, toId, amount}]
+    const warnings = [];
+
     rounds.forEach(round => {
-        const roundParticipants = participants.filter(p => round.participantIds.includes(p.id));
-        if (roundParticipants.length === 0) return;
+        const roundName = round.name || `${round.id}차`;
+        const participantIds = round.participantIds || [];
+        const roundParticipants = participants.filter(p => participantIds.includes(p.id));
+        const totalPaid = getRoundTotal(round);
 
-        let perPersonAmounts = {};
+        if (roundParticipants.length === 0) {
+            if (totalPaid !== 0) warnings.push(`${roundName}: 참여자가 없어 정산에서 뺐어요`);
+            return;
+        }
 
+        // 1) 금액을 나눌 묶음(bucket) 만들기
+        const buckets = [];
         if (round.splitDrink) {
-            // 음주/음료/비음주 + 식사여부 분리 계산
-            const foodAmount = round.foodAmount || 0;
-            const drinkAmount = round.drinkAmount || 0;
-            const beverageAmount = round.beverageAmount || 0;
             const drinkerIds = round.drinkerIds || [];
             const beveragerIds = round.beveragerIds || [];
             const noFoodIds = round.noFoodIds || [];
-
-            // 음식값은 식사자만 1/N
-            const eaterCount = roundParticipants.filter(p => !noFoodIds.includes(p.id)).length;
-            // 술값은 음주자만 1/N
-            const drinkerCount = roundParticipants.filter(p => drinkerIds.includes(p.id)).length;
-            // 음료값은 음료주문자만 1/N
-            const beveragerCount = roundParticipants.filter(p => beveragerIds.includes(p.id)).length;
-
-            const foodPerPerson = eaterCount > 0 ? foodAmount / eaterCount : 0;
-            const drinkPerDrinker = drinkerCount > 0 ? drinkAmount / drinkerCount : 0;
-            const beveragePerBeverager = beveragerCount > 0 ? beverageAmount / beveragerCount : 0;
-
-            roundParticipants.forEach(p => {
-                let amount = 0;
-                if (!noFoodIds.includes(p.id)) amount += foodPerPerson;
-                if (drinkerIds.includes(p.id)) amount += drinkPerDrinker;
-                else if (beveragerIds.includes(p.id)) amount += beveragePerBeverager;
-                perPersonAmounts[p.id] = amount;
+            buckets.push({
+                label: '음식값',
+                amount: toWon(round.foodAmount),
+                members: roundParticipants.filter(p => !noFoodIds.includes(p.id)),
+            });
+            buckets.push({
+                label: '술값',
+                amount: toWon(round.drinkAmount),
+                members: roundParticipants.filter(p => drinkerIds.includes(p.id)),
+            });
+            buckets.push({
+                label: '음료값',
+                amount: toWon(round.beverageAmount),
+                // 음주자는 음료값을 내지 않으므로 음료 인원에서도 뺀다 (인원과 부과 대상 일치)
+                members: roundParticipants.filter(p => beveragerIds.includes(p.id) && !drinkerIds.includes(p.id)),
             });
         } else {
-            // 단순 1/N
-            const totalAmount = round.totalAmount || 0;
-            const perPerson = roundParticipants.length > 0 ? totalAmount / roundParticipants.length : 0;
-            roundParticipants.forEach(p => {
-                perPersonAmounts[p.id] = perPerson;
-            });
+            buckets.push({ label: '총 금액', amount: toWon(round.totalAmount), members: roundParticipants });
         }
 
-        // 100원 단위 반올림
-        Object.keys(perPersonAmounts).forEach(id => {
-            perPersonAmounts[id] = roundToHundred(perPersonAmounts[id]);
-        });
-
-        // 매트릭스에 기록 (결제자 포함 모두 동일하게 자기 몫 표시)
-        roundParticipants.forEach(p => {
-            matrix[p.id][round.id] = perPersonAmounts[p.id];
-        });
-
-        // 잔액 계산
-        const totalPaid = round.splitDrink
-            ? (round.foodAmount || 0) + (round.drinkAmount || 0) + (round.beverageAmount || 0)
-            : (round.totalAmount || 0);
-
-        roundParticipants.forEach(p => {
-            if (p.id === round.payerId) {
-                // 결제자: 총액 - 자기 몫 = 받을 돈
-                balances[p.id] += totalPaid - perPersonAmounts[p.id];
-            } else {
-                // 참여자: 자기 몫만큼 빚
-                balances[p.id] -= perPersonAmounts[p.id];
+        // 2) 묶음별 1/N (내림) — 나머지는 아래에서 한 번에 처리
+        const shares = {};
+        roundParticipants.forEach(p => { shares[p.id] = 0; });
+        buckets.forEach(b => {
+            if (b.amount === 0) return;
+            let members = b.members;
+            if (members.length === 0) {
+                // 낼 사람이 없는 금액이 사라지지 않도록 참석자 전체로 나눈다
+                members = roundParticipants;
+                warnings.push(`${roundName}: ${b.label}을 낼 사람이 없어 참석자 전체로 나눴어요`);
             }
+            const base = Math.floor(b.amount / members.length);
+            members.forEach(p => { shares[p.id] += base; });
         });
 
+        // 3) 끝전 = 총액 - 몫의 합 → 끝전 부담자에게
+        const sumShares = roundParticipants.reduce((s, p) => s + shares[p.id], 0);
+        const remainder = totalPaid - sumShares;
+        if (remainder !== 0) {
+            const attending = id => roundParticipants.some(p => p.id === id);
+            const bearerId = attending(remainderBearerId) ? remainderBearerId
+                : attending(round.payerId) ? round.payerId
+                : roundParticipants[0].id;
+            shares[bearerId] += remainder;
+            remainders.push({ roundId: round.id, roundName, toId: bearerId, amount: remainder });
+            notes[bearerId].push(`${roundName} 끝전 ${remainder}원`);
+        }
+
+        // 매트릭스에 기록 (결제자 포함 모두 자기 몫 표시)
+        roundParticipants.forEach(p => {
+            matrix[p.id][round.id] = shares[p.id];
+        });
+
+        // 4) 잔액: 결제자는 결제액 전부를 받고, 참석자는 각자 몫을 낸다
+        if (!participantIdSet.has(round.payerId)) {
+            if (totalPaid !== 0) warnings.push(`${roundName}: 결제자가 지정되지 않아 송금 계산에서 뺐어요`);
+            return;
+        }
+        balances[round.payerId] += totalPaid;
+        roundParticipants.forEach(p => { balances[p.id] -= shares[p.id]; });
     });
 
     // 비고: 차수별 상태 표시 (음료 / 비음주 / 음식X / 참석만)
     participants.forEach(p => {
         const splitRoundsForP = rounds.filter(r =>
-            r.splitDrink && r.participantIds.includes(p.id)
+            r.splitDrink && (r.participantIds || []).includes(p.id)
         );
         if (splitRoundsForP.length === 0) return;
 
-        // 차수별 상태 분류
-        const attendOnlyRounds = [];  // 음식X + 비음주 → "참석만"
-        const beverageRounds = [];    // 음료 주문자 (음식 여부 무관)
-        const soberEaterRounds = [];  // 비음주 + 식사
-        const noFoodDrinkerRounds = []; // 음주 + 음식X
+        const attendOnlyRounds = [];
+        const beverageRounds = [];
+        const soberEaterRounds = [];
+        const noFoodDrinkerRounds = [];
 
         splitRoundsForP.forEach(r => {
             const isDrinker = (r.drinkerIds || []).includes(p.id);
@@ -123,8 +148,8 @@ export function calculateSettlement(participants, rounds) {
             }
         });
 
-        const label = (rounds, text, all) =>
-            all ? text : `${rounds.map(r => r.name || `${r.id}차`).join('·')} ${text}`;
+        const label = (rs, text, all) =>
+            all ? text : `${rs.map(r => r.name || `${r.id}차`).join('·')} ${text}`;
 
         if (attendOnlyRounds.length > 0)
             notes[p.id].push(label(attendOnlyRounds, '참석만', attendOnlyRounds.length === splitRoundsForP.length));
@@ -147,68 +172,73 @@ export function calculateSettlement(participants, rounds) {
         totals[p.id] = sum;
     });
 
-    // 최소 송금 계산
+    // 최소 송금 계산 (정수 그대로, 반올림 없음)
     const transfers = minimizeTransactions(balances, participants);
 
-    return { matrix, totals, notes, transfers };
+    return { matrix, totals, notes, transfers, remainders, warnings, balances };
 }
 
 /**
- * 최소 송금 횟수로 정산 계산
+ * 차수 총액 (원, 정수)
+ */
+export function getRoundTotal(round) {
+    return round.splitDrink
+        ? toWon(round.foodAmount) + toWon(round.drinkAmount) + toWon(round.beverageAmount)
+        : toWon(round.totalAmount);
+}
+
+/**
+ * 입력값을 정수 원으로 (이전 버전 저장값·문자열 방어)
+ */
+function toWon(value) {
+    const n = Math.round(Number(value) || 0);
+    return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * 최소 송금 횟수로 정산 계산 — 정수 잔액을 그대로 사용하므로
+ * 송금액의 합이 받을 돈과 1원까지 일치한다.
  */
 function minimizeTransactions(balances, participants) {
     const transfers = [];
     const nameMap = {};
     participants.forEach(p => { nameMap[p.id] = p.name; });
 
-    // 채권자(받을 사람)와 채무자(보낼 사람) 분리
-    let creditors = []; // {id, amount} — 양수
-    let debtors = [];   // {id, amount} — 양수(절대값)
+    const creditors = []; // {id, amount} — 양수
+    const debtors = [];   // {id, amount} — 양수(절대값)
 
-    Object.keys(balances).forEach(id => {
-        const bal = roundToHundred(balances[id]);
-        if (bal > 0) {
-            creditors.push({ id, amount: bal });
-        } else if (bal < 0) {
-            debtors.push({ id, amount: Math.abs(bal) });
-        }
+    // participants 순서로 순회해 결과가 항상 같은 순서로 나오게 한다
+    participants.forEach(p => {
+        const bal = balances[p.id] || 0;
+        if (bal > 0) creditors.push({ id: p.id, amount: bal });
+        else if (bal < 0) debtors.push({ id: p.id, amount: -bal });
     });
 
-    // 금액 큰 순으로 정렬
     creditors.sort((a, b) => b.amount - a.amount);
     debtors.sort((a, b) => b.amount - a.amount);
 
-    // 그리디 매칭
-    while (creditors.length > 0 && debtors.length > 0) {
-        const creditor = creditors[0];
-        const debtor = debtors[0];
+    let ci = 0;
+    let di = 0;
+    while (ci < creditors.length && di < debtors.length) {
+        const creditor = creditors[ci];
+        const debtor = debtors[di];
         const transferAmount = Math.min(creditor.amount, debtor.amount);
 
-        if (transferAmount > 0) {
-            transfers.push({
-                from: nameMap[debtor.id],
-                fromId: debtor.id,
-                to: nameMap[creditor.id],
-                toId: creditor.id,
-                amount: roundToHundred(transferAmount)
-            });
-        }
+        transfers.push({
+            from: nameMap[debtor.id],
+            fromId: debtor.id,
+            to: nameMap[creditor.id],
+            toId: creditor.id,
+            amount: transferAmount
+        });
 
         creditor.amount -= transferAmount;
         debtor.amount -= transferAmount;
-
-        if (creditor.amount <= 0) creditors.shift();
-        if (debtor.amount <= 0) debtors.shift();
+        if (creditor.amount === 0) ci++;
+        if (debtor.amount === 0) di++;
     }
 
     return transfers;
-}
-
-/**
- * 100원 단위 반올림
- */
-function roundToHundred(amount) {
-    return Math.round(amount / 100) * 100;
 }
 
 /**
@@ -252,9 +282,7 @@ export function formatResultText(participants, rounds, result, payerBankInfos = 
     let grandTotal = 0;
     rounds.forEach(round => {
         const count = round.participantIds.length;
-        const total = round.splitDrink
-            ? (round.foodAmount || 0) + (round.drinkAmount || 0) + (round.beverageAmount || 0)
-            : (round.totalAmount || 0);
+        const total = getRoundTotal(round);
         if (total === 0) return;
         grandTotal += total;
         const payer = participants.find(p => p.id === round.payerId);
@@ -264,6 +292,10 @@ export function formatResultText(participants, rounds, result, payerBankInfos = 
     if (rounds.length > 1) {
         lines.push(`총 합계: ${formatAmount(grandTotal)}`);
     }
+    (result.remainders || []).forEach(r => {
+        const bearer = participants.find(p => p.id === r.toId);
+        if (bearer) lines.push(`🪙 ${r.roundName} 끝전 ${formatAmount(r.amount)}은 ${bearer.name} 부담`);
+    });
 
     lines.push('');
     lines.push('─────────────────');
